@@ -589,9 +589,7 @@ class InProcRunnerContext:
             # __name__ on Python 3.10/3.11 (AttributeError) and only yields "Union" on 3.12+.
             # Use the readable repr for anything that isn't a plain class.
             expected = (
-                event.response_type.__name__
-                if isinstance(event.response_type, type)
-                else str(event.response_type)
+                event.response_type.__name__ if isinstance(event.response_type, type) else str(event.response_type)
             )
             raise TypeError(
                 f"Response type mismatch for request_id {request_id}: "
