@@ -5,7 +5,7 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional, Union
 
 import pytest
 
@@ -580,3 +580,105 @@ async def test_send_request_info_response_union_type_mismatch_message() -> None:
 
     with pytest.raises(TypeError, match=r"expected int \| str, got float"):
         await runner_context.send_request_info_response("union-req", 3.14)
+
+
+@pytest.mark.parametrize(
+    ("response_type", "serialized"),
+    [
+        (int | str, "builtins.int | builtins.str"),
+        (str | None, "builtins.str | builtins.NoneType"),
+        (Union[int, str], "builtins.int | builtins.str"),  # noqa: UP007
+        (Optional[MockRequest], f"{__name__}.MockRequest | builtins.NoneType"),  # noqa: UP045
+    ],
+)
+def test_workflow_event_from_dict_roundtrips_union_response_type(response_type: Any, serialized: str) -> None:
+    """A union response_type survives the to_dict/from_dict round trip used for checkpointing."""
+    event = WorkflowEvent.request_info(
+        request_id="union-req",
+        source_executor_id="gateway",
+        request_data="payload",
+        response_type=response_type,
+    )
+
+    payload = event.to_dict()
+    assert payload["response_type"] == serialized
+
+    restored = WorkflowEvent.from_dict(payload)
+
+    assert restored.response_type == response_type
+    assert restored.request_type is str
+
+
+def test_workflow_event_from_dict_union_member_must_pass_allowlist(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every union member is resolved under the single-type rules; one bad member rejects the union."""
+    module_name = "_request_info_untrusted_union_member"
+    marker_path = _write_observable_type_module(tmp_path, module_name)
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    class TrustedResponse:
+        pass
+
+    trusted_name = f"{TrustedResponse.__module__}.{TrustedResponse.__qualname__}"
+    base = {
+        "type": "request_info",
+        "data": "Approve?",
+        "request_id": "request-123",
+        "source_executor_id": "review_gateway",
+        "request_type": "builtins.str",
+    }
+
+    # A member from a module that is not loaded is never imported, even next to an allowed member.
+    with pytest.raises(ModuleNotFoundError, match=f"No module named '{module_name}'"):
+        WorkflowEvent.from_dict(
+            {**base, "response_type": f"{trusted_name} | {module_name}.Attack"},
+            allowed_types={trusted_name: TrustedResponse},
+        )
+    assert module_name not in sys.modules
+    assert not marker_path.exists()
+
+    # The allowed member alone resolves; the union only resolves when every member is resolvable.
+    assert (
+        WorkflowEvent.from_dict(
+            {**base, "response_type": trusted_name}, allowed_types={trusted_name: TrustedResponse}
+        ).response_type
+        is TrustedResponse
+    )
+    with pytest.raises(ModuleNotFoundError):
+        WorkflowEvent.from_dict({**base, "response_type": f"builtins.int | {trusted_name}"})
+
+    # A full union string used as an allowed_types key does not bypass the per-member checks.
+    with pytest.raises(ModuleNotFoundError):
+        WorkflowEvent.from_dict(
+            {**base, "response_type": f"builtins.int | {trusted_name}"},
+            allowed_types={f"builtins.int | {trusted_name}": TrustedResponse},
+        )
+
+    # Empty members are rejected.
+    for malformed in ("builtins.int | ", " | builtins.int", "builtins.int || builtins.str", "|"):
+        with pytest.raises(ValueError, match="Malformed serialized union type"):
+            WorkflowEvent.from_dict({**base, "response_type": malformed})
+
+
+def test_workflow_event_single_type_payload_format_unchanged() -> None:
+    """Single-type payloads keep their existing format and still deserialize unchanged."""
+    event = WorkflowEvent.request_info(
+        request_id="request-123",
+        source_executor_id="review_gateway",
+        request_data="payload",
+        response_type=int,
+    )
+    assert event.to_dict()["response_type"] == "builtins.int"
+
+    restored = WorkflowEvent.from_dict({
+        "type": "request_info",
+        "data": "payload",
+        "request_id": "request-123",
+        "source_executor_id": "review_gateway",
+        "request_type": "builtins.str",
+        "response_type": "builtins.bool",
+    })
+    assert restored.request_type is str
+    assert restored.response_type is bool

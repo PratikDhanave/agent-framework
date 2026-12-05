@@ -408,13 +408,29 @@ def _coerce_dict_to_dataclass(data: dict[str, Any], target_cls: type[Any]) -> An
 _SERIALIZED_TYPE_ALIASES: Mapping[str, type[Any]] = {"builtins.NoneType": type(None)}
 
 
-def serialize_type(t: type) -> str:
+# Separator between member names of a serialized union. A single serialized type name is a module
+# path plus a qualified name, neither of which can contain ``|``, so the encoding is unambiguous and
+# single-type strings keep their existing format.
+_UNION_SEPARATOR = " | "
+
+
+def serialize_type(t: type | UnionType) -> str:
     """Serialize a type to a string.
+
+    Unions (``int | str``, ``Union[int, str]``, ``Optional[int]``) serialize as their member
+    names joined by ``" | "``.
 
     For example,
 
     serialize_type(int) => "builtins.int"
+    serialize_type(int | None) => "builtins.int | builtins.NoneType"
     """
+    if get_origin(t) in (Union, UnionType):
+        return _UNION_SEPARATOR.join(_serialize_single_type(member) for member in get_args(t))
+    return _serialize_single_type(t)
+
+
+def _serialize_single_type(t: Any) -> str:
     return f"{t.__module__}.{t.__qualname__}"
 
 
@@ -422,13 +438,16 @@ def deserialize_type(
     serialized_type_string: str,
     *,
     allowed_types: Mapping[str, type[Any]] | None = None,
-) -> type:
+) -> type | UnionType:
     """Deserialize a serialized type string.
 
     Resolution is limited to exact caller-supplied types, a fixed alias table for builtin
     names that their module never binds (``builtins.NoneType``), or types already present
     in loaded module namespaces. This function never imports a module selected by
     the serialized value.
+
+    A serialized union (member names joined by ``" | "``) is resolved member by member, and
+    every member must pass the same checks as a single type name.
 
     Args:
         serialized_type_string: Fully qualified serialized type name.
@@ -438,12 +457,32 @@ def deserialize_type(
 
     deserialize_type("builtins.int") => int
     deserialize_type("builtins.NoneType") => type(None)
+    deserialize_type("builtins.int | builtins.str") => int | str
     """
+    if "|" not in serialized_type_string:
+        return _deserialize_single_type(serialized_type_string, allowed_types=allowed_types)
+
+    member_names = [name.strip() for name in serialized_type_string.split("|")]
+    if len(member_names) < 2 or not all(member_names):
+        raise ValueError(f"Malformed serialized union type {serialized_type_string!r}.")
+
+    resolved_union: Any = None
+    for member_name in member_names:
+        member = _deserialize_single_type(member_name, allowed_types=allowed_types)
+        resolved_union = member if resolved_union is None else resolved_union | member
+    return cast("type | UnionType", resolved_union)
+
+
+def _deserialize_single_type(
+    serialized_type_string: str,
+    *,
+    allowed_types: Mapping[str, type[Any]] | None = None,
+) -> type:
     if allowed_types is not None and serialized_type_string in allowed_types:
         resolved = allowed_types[serialized_type_string]
         if not _is_runtime_type(resolved):
             raise TypeError(f"allowed_types entry {serialized_type_string!r} must be a type.")
-        if serialize_type(resolved) != serialized_type_string:
+        if _serialize_single_type(resolved) != serialized_type_string:
             raise ValueError(f"allowed_types entry {serialized_type_string!r} does not match the supplied type.")
         return resolved
 
